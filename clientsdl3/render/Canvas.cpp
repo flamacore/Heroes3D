@@ -153,6 +153,11 @@ static SDL_Texture * uploadSurfaceRegion(SDL_Surface * surface, const Rect & are
 	return texture;
 }
 
+bool Canvas::hasCurrentTarget() const
+{
+	return renderTarget && renderTargetGeneration == GpuResources::get().generation();
+}
+
 void Canvas::bindRenderTarget() const
 {
 	SDL_Renderer * renderer = GpuResources::get().renderer();
@@ -346,6 +351,64 @@ void Canvas::drawTransparent(const Canvas & image, const Point & pos, double tra
 	CSDL_Ext::blitSurface(image.surface, image.renderArea, surface, transformPos(pos));
 	SDL_SetSurfaceAlphaMod(image.surface, 255);
 	SDL_SetSurfaceBlendMode(image.surface, oldMode);
+}
+
+std::vector<uint32_t> Canvas::readLogicalRGBA() const
+{
+	if(!renderTarget)
+		return {};
+	bindRenderTarget();
+	const int scale = getScalingFactor();
+	const int w = renderArea.w / scale, h = renderArea.h / scale;
+	SDL_Rect region{renderArea.x, renderArea.y, renderArea.w, renderArea.h};
+	auto * raw = SDL_RenderReadPixels(GpuResources::get().renderer(), &region);
+	if(!raw)
+		return {};
+	auto * rgba = SDL_ConvertSurface(raw, SDL_PIXELFORMAT_RGBA32);
+	SDL_DestroySurface(raw);
+	if(!rgba)
+		return {};
+	std::vector<uint32_t> colors;
+	if(rgba->w == renderArea.w && rgba->h == renderArea.h)
+	{
+		colors.resize(w * h);
+		for(int y = 0; y < h; ++y)
+		{
+			auto * row = reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(rgba->pixels) + (y * scale + scale / 2) * rgba->pitch);
+			for(int x = 0; x < w; ++x)
+				colors[y * w + x] = row[x * scale + scale / 2];
+		}
+	}
+	SDL_DestroySurface(rgba);
+	return colors;
+}
+
+bool Canvas::drawProjected(const Canvas & image, const Point & pos, const std::vector<MeshPoint> & points, const std::vector<int> & indices)
+{
+	if(!renderTarget || !image.renderTarget || points.empty() || indices.empty())
+		return false;
+	bindRenderTarget();
+	auto * renderer = GpuResources::get().renderer();
+	const Point origin = transformPos(pos);
+	const float factor = getScalingFactor();
+	std::vector<SDL_Vertex> vertices;
+	vertices.reserve(points.size());
+	for(const auto & p : points)
+		vertices.push_back({{origin.x + factor * p.x, origin.y + factor * p.y}, {p.light[0] * p.opacity, p.light[1] * p.opacity, p.light[2] * p.opacity, p.opacity}, {p.u, p.v}});
+
+	// The sprite pass has already multiplied the layer's colour by its opacity.
+	SDL_BlendMode previous;
+	SDL_ScaleMode filter;
+	SDL_GetTextureBlendMode(image.renderTarget, &previous);
+	SDL_GetTextureScaleMode(image.renderTarget, &filter);
+	SDL_SetTextureScaleMode(image.renderTarget, SDL_SCALEMODE_LINEAR);
+	const bool ok = SDL_SetTextureBlendMode(image.renderTarget, SDL_BLENDMODE_BLEND_PREMULTIPLIED)
+		&& SDL_RenderGeometry(renderer, image.renderTarget, vertices.data(), vertices.size(), indices.data(), indices.size());
+	SDL_SetTextureScaleMode(image.renderTarget, filter);
+	SDL_SetTextureBlendMode(image.renderTarget, previous);
+	if(!ok)
+		logGpuIssueOnce(std::string("projected layer: ") + SDL_GetError());
+	return ok;
 }
 
 void Canvas::drawScaled(const Canvas & image, const Point & pos, const Point & targetSize)

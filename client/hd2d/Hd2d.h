@@ -39,6 +39,8 @@ void saveSettings();
 bool requested();
 /// Enabled in the settings, no failure so far and the screen is drawn by the GPU
 bool enabled();
+
+float townDepth();
 /// True after a failure or if the screen is not drawn by the GPU: original graphics are used
 bool unable();
 

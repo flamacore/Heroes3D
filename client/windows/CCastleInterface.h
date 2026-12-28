@@ -12,6 +12,7 @@
 #include "CWindowObject.h"
 #include "../widgets/Images.h"
 
+namespace hd2d { class TownScene; }
 class CBuilding;
 class CGTownInstance;
 class CSpell;
@@ -69,6 +70,8 @@ public:
 	void showPopupWindow(const Point & cursorPosition) override;
 	void mouseMoved (const Point & cursorPosition, const Point & lastUpdateDistance) override;
 	bool receiveEvent(const Point & position, int eventType) const override;
+	size_t layerIndex = 0;
+	std::vector<uint8_t> silhouette() const;
 	void tick(uint32_t msPassed) override;
 	void show(Canvas & to) override;
 	void showAll(Canvas & to) override;
@@ -138,11 +141,19 @@ public:
 /// Class for town screen management (town background and structures)
 class CCastleBuildings : public CIntObject
 {
+	friend class CBuildingRect;
 	std::shared_ptr<CPicture> background;
 	//List of buildings and structures that can represent them
 	std::map<BuildingID, std::vector<const CStructure *> > groups;
 	// actual IntObject's visible on screen
 	std::vector<std::shared_ptr<CBuildingRect>> buildings;
+#if defined(VCMI_HD2D_MAC) && defined(VCMI_SDL3)
+	std::unique_ptr<hd2d::TownScene> scene;
+	std::unique_ptr<Canvas> layer;
+	int layerScale = 0;
+#endif
+	bool projected = false;
+	float cameraX = 0, cameraY = 0, targetX = 0, targetY = 0;
 
 	const CGTownInstance * town;
 
@@ -160,8 +171,14 @@ class CCastleBuildings : public CIntObject
 
 	void drawOverlays(Canvas & to, std::vector<std::shared_ptr<CBuildingRect>> buildingRects);
 	void show(Canvas & to) override;
+	void showAll(Canvas & to) override;
+	void mouseMoved(const Point & cursorPosition, const Point & lastUpdateDistance) override;
+	void tick(uint32_t ms) override;
+	bool drawTown(Canvas & to, bool full);
+	Point transform(const Point & point, size_t layerIndex, bool inverse) const;
 public:
 	CBuildingRect * selectedBuilding;
+	void turnCamera(int direction);
 
 	CCastleBuildings(const CGTownInstance * town);
 	~CCastleBuildings();

@@ -63,6 +63,15 @@ bool enabled()
 	return hd::cfg.on && !failed && ENGINE->screenHandler().isGpuRenderingEnabled();
 }
 
+float townDepth()
+{
+#ifdef VCMI_HD2D_MAC
+	return enabled() && hd::cfg.town ? std::clamp(hd::cfg.town_depth, 0.f, 2.f) : 0.f;
+#else
+	return 0.f;
+#endif
+}
+
 bool unable()
 {
 	return failed || !ENGINE->screenHandler().isGpuRenderingEnabled();

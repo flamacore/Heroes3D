@@ -230,6 +230,7 @@ class Menu : public CWindowObject
 public:
 	Menu();
 
+	void keyPressed(EShortcut key) override;
 	void show(Canvas & to) override;
 	void notFocusedClick() override; ///< click outside closes the menu, also on the button that opened it
 };
@@ -297,10 +298,20 @@ Menu::Menu() : CWindowObject(BORDERED | SHADOW_DISABLED)
 	);
 	done->setTextOverlay(text("menu.close"), FONT_MEDIUM, Colors::YELLOW);
 
-	addUsedEvents(LCLICK);
+	addUsedEvents(LCLICK | KEYBOARD);
 	center();
 	if(ENGINE->screenDimensions().x >= WIDTH * 3 / 2) // On wide screens, move the menu to the side so the scene stays visible
 		moveTo(Point(20, pos.y));
+}
+
+void Menu::keyPressed(EShortcut key)
+{
+	if(key == EShortcut::MOVE_UP || key == EShortcut::MOVE_DOWN)
+	{
+		const int count = static_cast<int>(headings().size());
+		const int step = key == EShortcut::MOVE_UP ? -1 : 1;
+		tabs->setSelected((lastPage + step + count) % count);
+	}
 }
 
 void Menu::notFocusedClick()

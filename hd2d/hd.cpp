@@ -8,6 +8,7 @@
  *
  */
 #include "gfx.h"
+#include "apple/RayScene.h"
 #include "passes.h"
 #include "poses.h"
 #include "scene_shaders.h"
@@ -874,6 +875,7 @@ class FrameRenderer
 	void drawAmbientOcclusion();
 	void lightUniforms(GLuint p);
 	void drawSmoke();
+	TraceResult traceLighting();
 	void drawLighting();
 	void drawDepthOfField();
 	void drawShafts();
@@ -1631,14 +1633,127 @@ void FrameRenderer::drawSmoke()
 	fs_pass();
 }
 
+#ifdef VCMI_HD2D_MAC
+static TraceVertex vertexAt(V3 p, uint32_t tint)
+{
+	return {p.x, p.y, p.z, tint};
+}
+
+TraceResult FrameRenderer::traceLighting()
+{
+	if(!h.ray_quality || !traceSupported() || (h.ray_sun == 0 && h.ray_bounce == 0 && h.ray_water == 0 && h.ao <= 0))
+		return {};
+	// Intersections use the same camera as the deferred lighting pass. Include geometry
+	// behind the first visible surface so reflected rays can hit a different object.
+	static std::vector<TraceVertex> mesh;
+	mesh.clear();
+	auto quad = [](const TraceVertex & a, const TraceVertex & b, const TraceVertex & c, const TraceVertex & d)
+	{
+		mesh.insert(mesh.end(), {a, b, c, a, c, d});
+	};
+	auto ground = [&](float x, float y)
+	{
+		return vertexAt(to_view({x, y, land_height(land, x, y)}), 0x665848);
+	};
+	const int spacing = fight ? 32 : 16;
+	const int right = (b.wx + b.wn) * 32;
+	const int bottom = (b.wy + b.wm) * 32;
+	for(int y = b.wy * 32; y < bottom; y += spacing)
+		for(int x = b.wx * 32; x < right; x += spacing)
+			quad(ground(x, y), ground(x + spacing, y), ground(x + spacing, y + spacing), ground(x, y + spacing));
+
+	for(int i = nd; i < nd + nc; ++i)
+	{
+		const Spr & sprite = b.spr[i];
+		if(sprite.shape >= MAX_SHAPES || sprite.fade > 128 || sprite.fx & (FX_FLAT | FX_PATH | FX_SOFT) || sprite.w < 3 || sprite.h < 4)
+			continue;
+		const Inst & instance = in[i];
+		// Subdivide the alpha silhouette, sampling the same depth field as CARD_VS.
+		const int nx = std::clamp(static_cast<int>(sprite.w / 24.f + .5f), 1, 6);
+		const int ny = std::clamp(static_cast<int>(sprite.h / 20.f + .5f), 1, 8);
+		auto point = [&](int x, int y, int back)
+		{
+			return vertexAt(card_point(land, instance, sprite.ox + x, sprite.oy + y, back), 0x846c4d);
+		};
+		for(int back = 0; back < 2; ++back)
+		{
+			for(int iy = 0; iy < ny; ++iy)
+			{
+				const int y = sprite.h * iy / ny;
+				const int top = sprite.h * (iy + 1) / ny;
+				for(int ix = 0; ix < nx; ++ix)
+				{
+					const int x = sprite.w * ix / nx;
+					const int edge = sprite.w * (ix + 1) / nx;
+					bool solid = false;
+					const int samples = h.ray_quality == 2 ? 3 : 2;
+					for(int sy = 0; sy < samples && !solid; ++sy)
+						for(int sx = 0; sx < samples && !solid; ++sx)
+						{
+							const int localX = x + (edge - x) * (2 * sx + 1) / (2 * samples);
+							const int localY = y + (top - y) * (2 * sy + 1) / (2 * samples);
+							solid = atlas_solid(sprite, localX, localY);
+						}
+					if(solid)
+						quad(point(x, y, back), point(edge, y, back), point(edge, top, back), point(x, top, back));
+				}
+			}
+		}
+	}
+	if(fight && (fight->siege.town >= 0 || fight->siege.ship))
+		for(const auto & v : castleTriangles)
+			mesh.push_back(vertexAt(to_view({v.x + b.map->ox, v.y + b.map->oy, v.z}), v.tint));
+
+	TraceFrame frame{};
+	frame.battle = fight != nullptr;
+	frame.sun = {sun.x, sun.y, sun.z, power};
+	frame.sunColor = {sunc.x, sunc.y, sunc.z, .02f * std::max(h.shadow_softness, 0.f)};
+	frame.rays = {sun.x, sun.y, sun.z + s_meet * s_cam.dist, -s_meet};
+	const V3 up = dir_view({0, 0, 1});
+	frame.up = {up.x, up.y, up.z, 0.f};
+	frame.skyHorizon = {skyh.x, skyh.y, skyh.z, 0.f};
+	frame.skyZenith = {skyz.x, skyz.y, skyz.z, std::min(all, 1.f)};
+	frame.trace = {h.ao_radius, 260.f, 1200.f, reproj_ok ? .12f : 0.f};
+	frame.camera = {s_eye.s, s_eye.c, s_eye.f, s_eye.y};
+	frame.previous = {s_prev.s, s_prev.c, s_prev.f, s_prev.y};
+	const V3 delta = s_eye.e - s_prev.e;
+	frame.eyeDelta = {delta.x, delta.y, delta.z, 0};
+	frame.motion = t_scene.tex[5];
+	frame.frameIndex = fno;
+	const uint32_t effects = (h.ray_sun > 0.f && power > 0.f ? 1u : 0u) |
+		(h.ao > 0.f ? 2u : 0u) | (h.ray_bounce > 0.f ? 4u : 0u) | (h.ray_water > 0.f ? 8u : 0u);
+	frame.controls = {effects,
+		4u,
+		static_cast<uint32_t>(h.ray_quality == 2 ? 2 : 1),
+		static_cast<uint32_t>(h.ray_quality == 2 ? 2 : 1)};
+	const int count = std::min<int>(s_lights.size(), frame.lights.size());
+	frame.eye = {s_eye.f, static_cast<float>(h.taa ? fno % 32 : 0), static_cast<float>(count), static_cast<float>(h.ray_quality)};
+	for(int i = 0; i < count; ++i)
+	{
+		const Light & l = s_lights[i];
+		frame.lights[i] = {l.p.x, l.p.y, l.p.z, l.r};
+	}
+	return traceScene(frame, mesh, t_scene.tex[4], t_scene.tex[2], t_scene.tex[0]);
+}
+#endif
+
 void FrameRenderer::drawLighting()
 {
+#ifdef VCMI_HD2D_MAC
+	const auto traced = traceLighting();
+#else
+	const TraceResult traced = {};
+#endif
 	const GLuint depth = t_scene.tex[4];
 	const GLuint normal = t_scene.tex[2];
 	target(t_hdr, sw, sh, {GL_RGBA16F});
 	bind_target(t_hdr);
 	set_common(p_light, sw, sh, sw, sh);
 	tex(p_light, 0, "u_color", t_scene.tex[0]);
+	tex(p_light, 6, "u_traced", traced.texture);
+	tex(p_light, 7, "u_traceMasks", traced.masks);
+	tex(p_light, 8, "u_traceRefl", traced.reflection);
+	glUniform4f(L(p_light, "u_trace"), traced.texture ? 1.f : 0.f, h.ray_sun, h.ray_bounce, h.ray_water);
 	tex(p_light, 1, "u_albedo", t_scene.tex[1]);
 	tex(p_light, 2, "u_normal", normal);
 	tex(p_light, 3, "u_depth", depth);
