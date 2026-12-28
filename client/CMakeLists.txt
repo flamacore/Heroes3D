@@ -450,7 +450,7 @@ if(IOS)
 	)
 endif()
 
-list(APPEND vcmiclientcommon_HEADERS hd2d/Hd2d.h hd2d/HdBattle.h hd2d/HdMenu.h)
+list(APPEND vcmiclientcommon_HEADERS hd2d/Hd2d.h hd2d/HdBattle.h hd2d/HdMenu.h hd2d/TownCamera.h hd2d/TownScene.h)
 if(ENABLE_HD2D)
 	list(APPEND vcmiclientcommon_SRCS hd2d/Hd2d.cpp hd2d/HdBattle.cpp hd2d/HdMap.cpp hd2d/HdMenu.cpp hd2d/Pictures.cpp)
 	list(APPEND vcmiclientcommon_HEADERS hd2d/Pictures.h)

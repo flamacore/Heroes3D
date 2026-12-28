@@ -41,6 +41,16 @@ const Opt OPTS[] = {
 	F(battle_grass, 0, 2),
 	I(creature_interp, 0, 3, 4),
 	I(mod_fields, 0, 1, 0),
+#ifdef VCMI_HD2D_MAC
+	H("town"),
+	I(town, 0, 1, 0),
+	F(town_depth, 0, 2),
+	H("rays"),
+	I(ray_quality, 0, 2, 3),
+	F(ray_sun, 0, 1),
+	F(ray_bounce, 0, 1.5f),
+	F(ray_water, 0, 1),
+#endif
 	H("light"),
 	F(sun, 0, 2),
 	F(sky, 0, 3),

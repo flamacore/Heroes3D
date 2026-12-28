@@ -101,7 +101,7 @@ void SDLImageShared::scaledDraw(SDL_Surface * where, SDL_Palette * palette, cons
 	if(upscalingInProgress)
 		throw std::runtime_error("Attempt to access images that is still being loaded!");
 
-	if (!surf)
+	if (!surf || surf->w <= 0 || surf->h <= 0)
 		return;
 
 	Rect sourceRect(0, 0, surf->w, surf->h);
@@ -212,6 +212,9 @@ bool SDLImageShared::scaledDrawTexture(SDL_Renderer * renderer, SDL_Palette * pa
 {
 	if(upscalingInProgress || !surf)
 		return false;
+	// Empty animation frames have nothing to upload or draw.
+	if(surf->w <= 0 || surf->h <= 0)
+		return true;
 
 	SDL_Texture * source = getTexture(palette);
 	if(!source)
@@ -296,7 +299,7 @@ void SDLImageShared::draw(SDL_Surface * where, SDL_Palette * palette, const Poin
 	if(upscalingInProgress)
 		throw std::runtime_error("Attempt to access images that is still being loaded!");
 
-	if (!surf)
+	if (!surf || surf->w <= 0 || surf->h <= 0)
 		return;
 
 	Rect sourceRect(0, 0, surf->w, surf->h);

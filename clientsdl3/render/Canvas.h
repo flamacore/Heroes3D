@@ -9,6 +9,7 @@
  */
 #pragma once
 
+#include <array>
 #include "gui/TextAlignment.h"
 #include "lib/Rect.h"
 #include "lib/Color.h"
@@ -101,6 +102,9 @@ public:
 	/// True when this canvas draws with the GPU rather than into a surface
 	bool isRenderTarget() const { return renderTarget != nullptr; }
 
+	/// Whether an offscreen texture still belongs to the current renderer.
+	bool hasCurrentTarget() const;
+
 	/// The texture this canvas draws onto, for the screen handler to read from while it composes
 	/// the frame. Null for a surface-backed canvas.
 	SDL_Texture * getRenderTargetTexture() const { return renderTarget; }
@@ -130,6 +134,15 @@ public:
 
 	/// renders another canvas onto this canvas with scaling
 	void drawScaled(const Canvas &image, const Point & pos, const Point & targetSize);
+	/// Draw a mesh from a transparent atlas in logical pixels with normalized UVs.
+	struct MeshPoint
+	{
+		float x, y, u, v;
+		std::array<float, 3> light;
+		float opacity = 1;
+	};
+	std::vector<uint32_t> readLogicalRGBA() const;
+	bool drawProjected(const Canvas & image, const Point & pos, const std::vector<MeshPoint> & points, const std::vector<int> & indices);
 
 	/// renders single pixels with specified color
 	void drawPoint(const Point & dest, const ColorRGBA & color);

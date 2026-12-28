@@ -70,6 +70,11 @@ bool enabled()
 {
 	return false;
 }
+
+float townDepth()
+{
+	return 0.f;
+}
 bool saving()
 {
 	return false;

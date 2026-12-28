@@ -74,6 +74,12 @@ struct Config
 	float battle_hexes = 2;
 	int creature_interp = 0; ///< Poses between the images of creature animations: 0 none, 1 one, 2 three, 3 depending on the frame rate
 	int mod_fields = 1; ///< Battlefields of mods: 1 with their painted background, 0 with generated land
+	int town = 1;
+	float town_depth = 1;
+	int ray_quality = 1; ///< 0 off, 1 balanced, 2 higher sample density
+	float ray_sun = 0.72f;
+	float ray_bounce = 0.64f;
+	float ray_water = 0.72f;
 	int week = 1; ///< The sun follows the day of the week
 };
 extern Config cfg;

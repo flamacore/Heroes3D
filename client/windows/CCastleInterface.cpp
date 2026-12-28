@@ -44,6 +44,11 @@
 #include "../adventureMap/AdventureMapInterface.h"
 #include "../adventureMap/CList.h"
 #include "../adventureMap/CResDataBar.h"
+#include "../hd2d/Hd2d.h"
+#if defined(VCMI_HD2D_MAC) && defined(VCMI_SDL3)
+#include "../hd2d/TownScene.h"
+#include "../../lib/entities/faction/CFaction.h"
+#endif
 
 #include "../../lib/CConfigHandler.h"
 #include "../../lib/CSoundBase.h"
@@ -75,6 +80,21 @@ static bool useAvailableAmountAsCreatureLabel()
 {
 	return settings["gameTweaks"]["availableCreaturesAsDwellingLabel"].Bool();
 }
+
+class ScopedRectOffset
+{
+	Rect & rect;
+	Point offset;
+public:
+	ScopedRectOffset(Rect & target, Point delta): rect(target), offset(delta)
+	{
+		rect += offset;
+	}
+	~ScopedRectOffset()
+	{
+		rect -= offset;
+	}
+};
 
 struct UpgradableSlotsResult
 {
@@ -410,13 +430,16 @@ void CBuildingRect::mouseMoved (const Point & cursorPosition, const Point & last
 
 bool CBuildingRect::receiveEvent(const Point & position, int eventType) const
 {
-	if (!pos.isInside(position.x, position.y))
+	if(owner->projected && !owner->pos.isInside(position))
+		return false;
+	const Point local = owner->transform(position, layerIndex, true);
+	if (!pos.isInside(local.x, local.y))
 		return false;
 
-	if(area && area->isTransparent(position - pos.topLeft()))
+	if(area && area->isTransparent(local - pos.topLeft()))
 		return false;
 
-	return CIntObject::receiveEvent(position, eventType);
+	return CIntObject::receiveEvent(local, eventType);
 }
 
 CDwellingInfoBox::CDwellingInfoBox(int centerX, int centerY, const CGTownInstance * Town, int level)
@@ -736,6 +759,9 @@ CCastleBuildings::CCastleBuildings(const CGTownInstance* Town):
 	background->needRefresh = true;
 	pos.w = background->pos.w;
 	pos.h = background->pos.h;
+#ifdef VCMI_HD2D_MAC
+	addUsedEvents(MOVE | TIME);
+#endif
 
 	recreate();
 }
@@ -809,6 +835,12 @@ void CCastleBuildings::recreate()
 	};
 
 	std::ranges::sort(children, buildSorter); //TODO: create building in blit order
+
+	projected = false;
+#if defined(VCMI_HD2D_MAC) && defined(VCMI_SDL3)
+	scene.reset();
+	layer.reset();
+#endif
 }
 
 void CCastleBuildings::drawOverlays(Canvas & to, std::vector<std::shared_ptr<CBuildingRect>> buildingRects)
@@ -835,6 +867,7 @@ void CCastleBuildings::drawOverlays(Canvas & to, std::vector<std::shared_ptr<CBu
 		if(contentRect.w <= 0 || contentRect.h <= 0)
 			continue; // border image has no visible content (e.g. fully transparent), nothing to label
 		auto center = Rect(buildingRect->pos.x + contentRect.x, buildingRect->pos.y + contentRect.y, contentRect.w, contentRect.h).center();
+		center = transform(center, buildingRect->layerIndex, false);
 		Point dimensions(font->getStringWidth(overlay), font->getLineHeight());
 		Rect textRect = Rect(center - dimensions / 2, dimensions).resize(2);
 
@@ -854,11 +887,154 @@ void CCastleBuildings::drawOverlays(Canvas & to, std::vector<std::shared_ptr<CBu
 
 void CCastleBuildings::show(Canvas & to)
 {
-	CIntObject::show(to);
+	if(!drawTown(to, false))
+		CIntObject::show(to);
 
 	bool showTextOverlay = (ENGINE->isKeyboardAltDown() || ENGINE->input().getNumTouchFingers() == 2) && settings["general"]["enableOverlay"].Bool();
 	if(showTextOverlay)
 		drawOverlays(to, buildings);
+}
+
+void CCastleBuildings::showAll(Canvas & to)
+{
+	if(!drawTown(to, true))
+		CIntObject::showAll(to);
+}
+
+std::vector<uint8_t> CBuildingRect::silhouette() const
+{
+	std::vector<uint8_t> mask(pos.w * pos.h);
+	const auto image = anim->getImage(first, group);
+	if(image)
+		for(int y = 0; y < pos.h; ++y)
+			for(int x = 0; x < pos.w; ++x)
+				mask[y * pos.w + x] = image->isTransparent(Point(x, y)) ? 0 : 255;
+	return mask;
+}
+
+bool CCastleBuildings::drawTown(Canvas & to, bool full)
+{
+	projected = false;
+#if defined(VCMI_HD2D_MAC) && defined(VCMI_SDL3)
+	const float strength = hd2d::townDepth();
+	if(!strength || !to.isRenderTarget() || pos.w != 800 || pos.h != 374)
+		return false;
+
+	if(!scene)
+	{
+		scene = std::make_unique<hd2d::TownScene>();
+		if(!scene->begin(town->getFaction()->getJsonKey()))
+			return false;
+		for(auto * object : children)
+		{
+			auto * building = dynamic_cast<CBuildingRect *>(object);
+			if(!building)
+				continue;
+			const auto * structure = building->str->getBuilding();
+			const int id = structure ? structure->bid.getNum() : -1;
+			const Rect & box = building->pos;
+			if(!scene->accepts(box.w, box.h))
+				return false;
+			building->layerIndex = scene->add(id, box.topLeft() - pos.topLeft(), box.dimensions(), building->silhouette());
+		}
+		scene->finish();
+	}
+	if(!scene->ready())
+		return false;
+	const int factor = to.getScalingFactor();
+	if(!layer || factor != layerScale || (layer->isRenderTarget() && !layer->hasCurrentTarget()))
+	{
+		layer = std::make_unique<Canvas>(ENGINE->screenHandler().createOffscreenCanvas(scene->size));
+		layerScale = factor;
+	}
+	if(!layer->isRenderTarget())
+		return false;
+
+	layer->drawColor(Rect(Point(), scene->size), ColorRGBA(0, 0, 0, 0));
+	for(auto * object : children)
+	{
+		auto * building = dynamic_cast<CBuildingRect *>(object);
+		if(!building && object != background.get())
+			continue;
+		if(!(object->recActions & (full ? SHOWALL : UPDATE)))
+			continue;
+		const size_t index = building ? building->layerIndex : 0;
+		ScopedRectOffset offset(object->pos, scene->origin(index) - object->pos.topLeft());
+		if(full)
+			object->showAll(*layer);
+		else
+			object->show(*layer);
+	}
+	CanvasClipRectGuard clip(to, pos);
+	projected = scene->draw(to, *layer, pos.topLeft(), cameraX * strength, cameraY * strength);
+#endif
+	return projected;
+}
+
+void CCastleBuildings::mouseMoved(const Point & cursorPosition, const Point & lastUpdateDistance)
+{
+	if(!hd2d::townDepth() || lastUpdateDistance == Point())
+		return;
+	const Point delta = cursorPosition - pos.center();
+	targetX = std::clamp(2.f * delta.x / std::max(1, pos.w), -1.f, 1.f);
+	targetY = std::clamp(2.f * delta.y / std::max(1, pos.h), -1.f, 1.f);
+}
+
+void CCastleBuildings::turnCamera(int direction)
+{
+	if(!hd2d::townDepth())
+		return;
+	targetX = std::clamp(targetX + direction * .5f, -1.f, 1.f);
+	targetY = 0;
+}
+
+void CCastleBuildings::tick(uint32_t ms)
+{
+	if(!hd2d::townDepth())
+	{
+		cameraX = cameraY = targetX = targetY = 0;
+		projected = false;
+		return;
+	}
+	if(targetX == cameraX && targetY == cameraY)
+		return;
+	const float step = 1.f - std::exp(-.0016f * std::min(ms, 100u));
+	auto ease = [step](float value, float target)
+	{
+		return std::abs(target - value) < .002f ? target : value + (target - value) * step;
+	};
+	cameraX = ease(cameraX, targetX);
+	cameraY = ease(cameraY, targetY);
+
+	// A moving building can slide out from under a stationary cursor.
+	const Point cursor = ENGINE->getCursorPosition();
+	if(pos.isInside(cursor))
+	{
+		CBuildingRect * front = nullptr;
+		for(const auto & building : buildings)
+			if(building->area && building->receiveEvent(cursor, HOVER) && (!front || *front < *building))
+				front = building.get();
+		if(front != selectedBuilding)
+		{
+			if(selectedBuilding)
+				selectedBuilding->hover(false);
+			if(front)
+				front->hover(true);
+		}
+	}
+	redraw();
+}
+
+Point CCastleBuildings::transform(const Point & point, size_t layerIndex, bool inverse) const
+{
+#if defined(VCMI_HD2D_MAC) && defined(VCMI_SDL3)
+	if(projected && scene)
+	{
+		const float strength = hd2d::townDepth();
+		return pos.topLeft() + scene->transform(point - pos.topLeft(), layerIndex, inverse, cameraX * strength, cameraY * strength);
+	}
+#endif
+	return point;
 }
 
 void CCastleBuildings::addBuilding(BuildingID building)
@@ -1770,6 +1946,10 @@ void CCastleInterface::keyPressed(EShortcut key)
 {
 	switch(key)
 	{
+	case EShortcut::MOVE_LEFT:
+	case EShortcut::MOVE_RIGHT:
+		builds->turnCamera(key == EShortcut::MOVE_LEFT ? -1 : 1);
+		break;
 	case EShortcut::MOVE_UP:
 		townlist->selectPrev();
 		break;

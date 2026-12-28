@@ -87,3 +87,12 @@ On mobile devices the smoke over unexplored areas is off by default, volcano clo
 The settings window opens with the button "3D graphics" in the settings window of the game or with Ctrl+O. On mobile devices, the adventure map also has a button for it while 3D graphics are on.
 
 Settings are listed in `hd2d/config.cpp`. Values that differ from the defaults are stored in `persistentStorage.json` under `hd2d`. Names and descriptions use the translation keys `vcmi.hd2d.*`.
+
+## Towns and Metal lighting on macOS
+
+Use Ctrl+O and the up and down arrows to select a page. The two pages have independent controls.
+
+- In Towns, move the pointer or use the left and right arrows. The camera projects the original 800 × 374 panorama with an 858-pixel focal length. A building rests on the terrain and the structures already drawn beneath it. Each building uses its own depth field for the painted surface, selection border and click mask.
+- Ray tracing offers Off, Balanced and High. The Mac client builds a Metal acceleration structure from terrain, sprite silhouettes and siege geometry. The compute pass traces sun and local visibility, ambient occlusion, diffuse lighting and water reflections. A motion vector and the previous camera reproject the unfiltered estimates. A bilateral filter rejects samples across depth and normal boundaries. Balanced uses one sixth of each view dimension and High uses one quarter. Towns compute lighting when buildings or ray settings change. A device without Metal ray support keeps the existing lighting.
+- The client uses the [flamacore town and ray sources](https://github.com/flamacore/heroes3-hd2d/tree/e8c23dd7f10e9a1dd7acbf7dad48cd00ca89dd8d). The macOS bundle install places the three files from `hd2d/flamacore` in `Contents/Resources/Heroes3D`. The original `src/towns.bin` contains numeric depth, terrain and window metadata for nine base factions, Cove, Factory and Bulwark. Missing fields, unknown towns and custom-sized backgrounds use the classic view. The installation adds no mod or save dependencies.
+- The Mac renderer uses the existing VCMI panel, animated sprites and native Metal ray queries. It mirrors the panorama edges and leaves camera movement to the player. The Windows renderer extends the painting outside its frame and supports automatic camera motion. The Mac port uses sampled silhouettes, local filtering and cached town illumination. It has no DXR process or DLSS integration.

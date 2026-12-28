@@ -9,7 +9,10 @@
  */
 #include "StdInc.h"
 
+#include "../../client/hd2d/TownCamera.h"
 #include "../../hd2d/config.h"
+#include "../../hd2d/TownField.h"
+#include "../../hd2d/passes.h"
 #include "../../hd2d/apple/MetalShader.h"
 #include "../../hd2d/poses.h"
 #include "../../hd2d/scene.h"
@@ -179,4 +182,106 @@ TEST(Hd2dTest, MetalShaders)
 	EXPECT_TRUE(has(fragment, "o.c1 = s.o_f[1];"));
 	EXPECT_TRUE(has(fragment, "sampler2DBorder u_fog"));
 	EXPECT_FALSE(has(fragment, "u_sun"));
+}
+
+TEST(Hd2dTest, TownPicksProjectedBuilding)
+{
+	for(float turn = -2.f; turn <= 2.f; turn += .25f)
+		for(float tilt = -2.f; tilt <= 2.f; tilt += .25f)
+		{
+			const hd2d::TownCamera camera(800, 374, turn, tilt);
+			for(float depth : {.83f, 1.f, 1.3f, 2.1f, 6.f, 12.f, 32.f})
+				for(float x : {0.f, 167.f, 400.f, 799.f})
+					for(float y : {0.f, 80.f, 187.f, 373.f})
+					{
+						const auto screen = camera.project(x, y, depth);
+						const auto local = camera.unproject(screen[0], screen[1], depth);
+						EXPECT_NEAR(x, local[0], .001f);
+						EXPECT_NEAR(y, local[1], .001f);
+						if(!turn && !tilt)
+						{
+							EXPECT_NEAR(x, screen[0], .001f);
+							EXPECT_NEAR(y, screen[1], .001f);
+						}
+					}
+			if(std::abs(turn) >= 1.f)
+				EXPECT_GT(std::abs(camera.project(400, 187, 1)[0] - camera.project(400, 187, 9)[0]), 10.f);
+		}
+}
+
+TEST(Hd2dTest, TownDepthFields)
+{
+	// Independently decoded reference pixels from the twelve source maps.
+	const float expected[] = {1.196720f, 1.270937f, 6.871162f, 6.569520f, 1.282791f, 2.360992f,
+		1.636081f, 1.137013f, 4.281057f, 1.122211f, 1.830723f, 1.717548f};
+	const auto file = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() / "hd2d/flamacore/towns.bin";
+	hd2d::TownField scene;
+	EXPECT_FALSE(scene.load(file, -1));
+	EXPECT_FALSE(scene.load(file, 12));
+	EXPECT_FALSE(scene.load(file.parent_path() / "LICENSE", 0));
+	for(int type = 0; type < 12; ++type)
+	{
+		SCOPED_TRACE(type);
+		ASSERT_TRUE(scene.load(file, type));
+		ASSERT_EQ(scene.ground.depth.size(), 800 * 374);
+		EXPECT_NEAR(scene.ground.at(410, 189), expected[type], .00002f);
+		for(const auto depth : scene.ground.depth)
+			if(!(depth > .8f && depth < 40.f))
+				FAIL() << "Invalid depth " << depth;
+		const std::vector<uint8_t> mask(61 * 84, 255);
+		const auto tower = scene.place(7, 295, 130, 61, 84, mask);
+		ASSERT_EQ(tower.depth.size(), mask.size());
+		EXPECT_GT(tower.at(325, 135), tower.at(325, 213));
+		for(int x = 296; x < 356; x++)
+			EXPECT_NEAR(tower.at(x, 213), tower.at(x - 1, 213), .02f);
+		for(float turn : {-2.f, -1.f, 0.f, 1.f, 2.f})
+		{
+			const hd2d::TownCamera camera(800, 374, turn, .5f);
+			for(float x : {298.5f, 325.5f, 352.5f})
+				for(float y : {132.5f, 165.5f, 210.5f})
+				{
+					const auto xy = camera.project(x, y, tower.at(x, y));
+					const auto hit = camera.pick(xy[0], xy[1], tower);
+					EXPECT_NEAR(hit[0], x, .1f);
+					EXPECT_NEAR(hit[1], y, .1f);
+				}
+		}
+		if(type == 0)
+		{
+			const auto floating = scene.place(36, 375, 130, 61, 84, mask);
+			EXPECT_EQ(floating.soft, 2);
+			EXPECT_NEAR(floating.at(405, 213), 9, .01f);
+		}
+	}
+}
+
+#ifdef VCMI_HD2D_MAC
+TEST(Hd2dTest, TownAndRayControlsAreIndependent)
+{
+	const Config previous = cfg;
+	cfg = config_defaults();
+	EXPECT_TRUE(config_set("town_depth", 9));
+	EXPECT_EQ(cfg.town_depth, 2);
+	EXPECT_TRUE(config_set("ray_quality", 0));
+	EXPECT_EQ(cfg.town, 1);
+	EXPECT_EQ(cfg.ray_quality, 0);
+	EXPECT_TRUE(config_set("ray_quality", 16));
+	EXPECT_EQ(cfg.ray_quality, 2);
+	EXPECT_TRUE(config_set("ray_water", -1));
+	EXPECT_EQ(cfg.ray_water, 0);
+	EXPECT_TRUE(config_set("town", 0));
+	EXPECT_EQ(cfg.ray_quality, 2);
+	cfg = previous;
+}
+#endif
+
+TEST(Hd2dTest, MetalLightPassFitsSamplerBudget)
+{
+	MetalLayout layout;
+	metal_shader(FS_VS, true, layout);
+	const auto translated = metal_shader(LIGHT_FS, false, layout);
+	EXPECT_NE(translated.find("u_traceMasks"), std::string::npos);
+	EXPECT_NE(translated.find("u_traced"), std::string::npos);
+	EXPECT_NE(translated.find("u_traceRefl"), std::string::npos);
+	EXPECT_LE(layout.textures, 16);
 }

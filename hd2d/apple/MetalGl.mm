@@ -10,7 +10,10 @@
 #include "MetalGl.h"
 #include "../gl.h"
 #include "MetalShader.h"
+#include "RayScene.h"
+#include "RayLighting.h"
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <map>
 #import <CoreVideo/CoreVideo.h>
@@ -938,6 +941,175 @@ static const GLubyte * GetStringi(GLenum, GLuint i)
 	return reinterpret_cast<const GLubyte *>(s_extensions[i].c_str());
 }
 }
+
+#if TARGET_OS_OSX
+static std::atomic_bool traceFailed = false;
+
+bool traceSupported()
+{
+	if(@available(macOS 11.0, *))
+		return !traceFailed && metal::s_device.supportsRaytracing;
+	return false;
+}
+
+static TraceResult traceError(const char * reason)
+{
+	hdlog("Metal ray tracing disabled: %s", reason);
+	traceFailed = true;
+	return {};
+}
+
+TraceResult traceScene(const TraceFrame & frame, const std::vector<TraceVertex> & vertices, uint32_t depth, uint32_t normal, uint32_t color)
+{
+	using namespace metal;
+	const auto exists = [](uint32_t t) { return t < s_textures.size() && s_textures[t].texture; };
+	if(!traceSupported() || vertices.empty() || !exists(depth) || !exists(normal) || !exists(color))
+		return {};
+	if(@available(macOS 11.0, *))
+	{
+		static id<MTLComputePipelineState> pipeline;
+		static id<MTLComputePipelineState> denoisePipeline;
+		static id<MTLBuffer> mesh;
+		static id<MTLAccelerationStructure> scene;
+		static TraceResult output;
+		static TraceResult working, history;
+		static uint32_t lastFrame = 0;
+		static bool lastBattle = false;
+		if(!pipeline)
+		{
+			NSError * error = nil;
+			MTLCompileOptions * options = [MTLCompileOptions new];
+			options.languageVersion = MTLLanguageVersion2_3;
+			id<MTLLibrary> lib = [s_device newLibraryWithSource:[NSString stringWithUTF8String:lightingKernel] options:options error:&error];
+			id<MTLFunction> kernel = [lib newFunctionWithName:@"illuminate"];
+			id<MTLFunction> denoise = [lib newFunctionWithName:@"denoise"];
+			if(!kernel || !denoise)
+				return traceError(error ? error.localizedDescription.UTF8String : "missing kernel");
+			pipeline = [s_device newComputePipelineStateWithFunction:kernel error:&error];
+			if(!pipeline)
+				return traceError(error.localizedDescription.UTF8String);
+			denoisePipeline = [s_device newComputePipelineStateWithFunction:denoise error:&error];
+			if(!denoisePipeline)
+				return traceError(error.localizedDescription.UTF8String);
+			GLuint names[3] = {};
+			GenTextures(3, names);
+			output = {names[0], names[1], names[2]};
+			GenTextures(3, names);
+			working = {names[0], names[1], names[2]};
+			GenTextures(3, names);
+			history = {names[0], names[1], names[2]};
+		}
+		id<MTLTexture> source = s_textures[depth].texture;
+		const NSUInteger divisor = frame.eye[3] > 1.f ? 4 : 6;
+		const NSUInteger w = (source.width + divisor - 1) / divisor;
+		const NSUInteger h = (source.height + divisor - 1) / divisor;
+		bool resized = false;
+		for(GLuint name : {output.texture, output.masks, output.reflection, working.texture, working.masks, working.reflection, history.texture, history.masks, history.reflection})
+		{
+			Texture & t = s_textures[name];
+			if(t.texture.width == w && t.texture.height == h)
+				continue;
+			MTLTextureDescriptor * d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:w height:h mipmapped:NO];
+			d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+			d.storageMode = MTLStorageModePrivate;
+			t.texture = [s_device newTextureWithDescriptor:d];
+			if(!t.texture)
+				return traceError("cannot allocate light buffers");
+			t.format = GL_RGBA16F;
+			t.filter[0] = t.filter[1] = GL_LINEAR;
+			t.wrap[0] = t.wrap[1] = GL_CLAMP_TO_EDGE;
+			t.sampler = nil;
+			resized = true;
+		}
+
+		// Encode after the G-buffer, before lighting, in the same ordered command buffer.
+		end_pass();
+		end_encoder();
+		id<MTLCommandBuffer> cmd = commands();
+		const size_t bytes = vertices.size() * sizeof(TraceVertex);
+		if(!scene || mesh.length != bytes || std::memcmp(mesh.contents, vertices.data(), bytes) != 0)
+		{
+			// Earlier frames may still be in flight. Never overwrite their geometry.
+			mesh = [s_device newBufferWithBytes:vertices.data() length:bytes options:MTLResourceStorageModeShared];
+			if(!mesh)
+				return traceError("cannot allocate triangles");
+			auto * geometry = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+			geometry.vertexBuffer = mesh;
+			geometry.vertexStride = sizeof(TraceVertex);
+			geometry.triangleCount = vertices.size() / 3;
+			geometry.opaque = YES;
+			auto * desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+			desc.geometryDescriptors = @[geometry];
+			desc.usage = MTLAccelerationStructureUsagePreferFastBuild;
+			const auto sizes = [s_device accelerationStructureSizesWithDescriptor:desc];
+			scene = [s_device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+			id<MTLBuffer> scratch = [s_device newBufferWithLength:sizes.buildScratchBufferSize options:MTLResourceStorageModePrivate];
+			if(!scene || !scratch)
+				return traceError("cannot allocate acceleration structure");
+			id<MTLAccelerationStructureCommandEncoder> build = [cmd accelerationStructureCommandEncoder];
+			if(!build)
+				return traceError("cannot encode acceleration structure");
+			[build buildAccelerationStructure:scene descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+			[build endEncoding];
+		}
+		id<MTLComputeCommandEncoder> encoder = [cmd computeCommandEncoder];
+		if(!encoder)
+			return traceError("cannot encode ray queries");
+		[encoder setComputePipelineState:pipeline];
+		[encoder setAccelerationStructure:scene atBufferIndex:0];
+		TraceFrame params = frame;
+		if(resized || lastBattle != frame.battle || lastFrame + 1 != frame.frameIndex || !exists(frame.motion))
+			params.trace[3] = 0;
+		[encoder setBytes:&params length:offsetof(TraceFrame, battle) atIndex:1];
+		[encoder setBuffer:mesh offset:0 atIndex:2];
+		[encoder setTexture:source atIndex:0];
+		[encoder setTexture:s_textures[normal].texture atIndex:1];
+		[encoder setTexture:s_textures[color].texture atIndex:2];
+		[encoder setTexture:s_textures[working.texture].texture atIndex:3];
+		[encoder setTexture:s_textures[working.masks].texture atIndex:4];
+		[encoder setTexture:s_textures[working.reflection].texture atIndex:5];
+		[encoder setTexture:s_textures[history.texture].texture atIndex:6];
+		[encoder setTexture:s_textures[history.masks].texture atIndex:7];
+		[encoder setTexture:s_textures[history.reflection].texture atIndex:8];
+		[encoder setTexture:exists(frame.motion) ? s_textures[frame.motion].texture : source atIndex:9];
+		[encoder dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+		[encoder endEncoding];
+		id<MTLComputeCommandEncoder> filter = [cmd computeCommandEncoder];
+		if(!filter)
+			return traceError("cannot encode ray denoising");
+		[filter setComputePipelineState:denoisePipeline];
+		[filter setTexture:s_textures[working.texture].texture atIndex:0];
+		[filter setTexture:s_textures[working.masks].texture atIndex:1];
+		[filter setTexture:s_textures[working.reflection].texture atIndex:2];
+		[filter setTexture:source atIndex:3];
+		[filter setTexture:s_textures[normal].texture atIndex:4];
+		[filter setTexture:s_textures[output.texture].texture atIndex:5];
+		[filter setTexture:s_textures[output.masks].texture atIndex:6];
+		[filter setTexture:s_textures[output.reflection].texture atIndex:7];
+		[filter dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+		[filter endEncoding];
+		std::swap(history, working);
+		lastFrame = frame.frameIndex;
+		if(resized || lastBattle != frame.battle)
+		{
+			const bool battle = frame.battle;
+			lastBattle = battle;
+			const size_t triangles = vertices.size() / 3;
+			[cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
+				if(done.status == MTLCommandBufferStatusCompleted)
+					hdlog("Metal ray tracing completed (%s): %lux%lu, %zu triangles", battle ? "battle" : "map", w, h, triangles);
+				else
+					traceError(done.error.localizedDescription.UTF8String);
+			}];
+		}
+		return output;
+	}
+	return {};
+}
+#else
+bool traceSupported() { return false; }
+TraceResult traceScene(const TraceFrame &, const std::vector<TraceVertex> &, uint32_t, uint32_t, uint32_t) { return {}; }
+#endif
 
 bool metal_start(void * layer)
 {

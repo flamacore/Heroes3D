@@ -111,6 +111,10 @@ void main()
 
 /// Lighting of the original graphics: sun shadows and relief, ambient occlusion, point lights, water, haze, unexplored areas
 inline constexpr const char * LIGHT_FS = R"(
+uniform sampler2D u_traced;
+uniform sampler2D u_traceMasks;
+uniform sampler2D u_traceRefl;
+uniform vec4 u_trace; // enabled, shadows, bounce, reflections
 uniform sampler2D u_color;
 uniform sampler2D u_albedo;
 uniform sampler2D u_normal;
@@ -229,6 +233,16 @@ void main()
 	vec3 c;
 	float lit, ndl;
 	vec3 add = vec3(0.0);
+	vec4 hit = vec4(0.0);
+	vec4 rayMask = vec4(1.0, 1.0, 0.0, 0.0);
+	float blend = 0.0;
+	if (u_trace.x > 0.5 && !nothing) {
+		hit = texture(u_traced, v_uv);
+		rayMask = texture(u_traceMasks, v_uv);
+		// Avoid leaking a foreground hit onto a distant surface after upsampling.
+		blend = 1.0 - smoothstep(5.0, 29.0, abs(rayMask.z - z));
+		ao = mix(ao, hit.a, blend * min(u_light.x, 1.0));
+	}
 	// Point lights, with wrapped diffuse so that standing sprites, which face the camera, are lit too
 	for (int i = 0; i < u_nlights; i++) {
 		vec3 l = u_lpos[i].xyz - p;
@@ -239,11 +253,13 @@ void main()
 		float att = (1.0 - x * x) * (1.0 - x * x) / (1.0 + 16.0 * x * x);
 		float wrap = dot(n, l / max(d, 1e-3));
 		wrap = u_sky0.w > 0.5 && dz.g > 1.5 && dz.g < 3.5 ? 0.62 + 0.38 * wrap : clamp(wrap * 0.7 + 0.3, 0.0, 1.0);
-		add += u_lcol[i].rgb * att * wrap;
+		float visible = abs(rayMask.w - float(i + 1)) < 0.45 ? mix(1.0, rayMask.y, blend * u_trace.y) : 1.0;
+		add += u_lcol[i].rgb * att * wrap * visible;
 	}
 	if (u_water.x > 0.5 && abs(dz.g - 4.0) < 0.5) {
 		// Water. The base colour is the light coming from below: the absorbed bed colour and the water's own
 		lit = sunShadow(p, n, dz.g, z);
+		lit = mix(lit, min(lit + 0.24, rayMask.x), blend * u_trace.y);
 		lit = mix(1.0, lit, u_shadowp.x);
 		vec3 V = -normalize(p), N = n, L = u_sun.xyz;
 		float ndv = dot(N, V);
@@ -276,6 +292,10 @@ void main()
 			vec3 own = min(m.rgb, vec3(m.a));
 			body = body * (1.0 - m.a) + own * vec3(0.92, 0.98, 1.06) * (u_ambient * u_day.z * mix(0.8, 1.0, lit) + add * u_light.y * 2.0) + (m.rgb - own) * 0.45;
 		}
+		if (blend > 0.0 && u_trace.w > 0.0) {
+			vec4 reflection = texture(u_traceRefl, v_uv);
+			body = mix(body, reflection.rgb * u_ambient * u_day.z, blend * u_trace.w * reflection.a * 0.66);
+		}
 		c = mix(body, refl, F) + sunc * spec * lit * u_water.y;
 		// Foam: white, lit as a rough surface
 		vec3 fc = vec3(0.92, 0.95, 0.97) * u_day.z * (0.5 + 0.5 * lit * clamp(ndl * 0.6 + 0.4, 0.0, 1.0)) * (0.75 + 0.3 * u_sun.w);
@@ -285,6 +305,7 @@ void main()
 	// Sun: shadows only on surfaces facing it; surfaces are brighter toward the sun and darker away from it
 	ndl = dot(n, u_sun.xyz);
 	lit = sunShadow(p, n, dz.g, z);
+	lit = mix(lit, min(lit + 0.24, rayMask.x), blend * u_trace.y);
 	float shade = u_day.z - u_day.x * u_shadowp.x * (1.0 - lit) * smoothstep(-0.05, 0.25, ndl);
 	shade *= 1.0 + 0.18 * (clamp(ndl, -1.0, 1.0) - 0.45);
 	// Relief: bumps facing the sun are brighter, facing away darker, flat ground unchanged. About a third of the
@@ -298,6 +319,7 @@ void main()
 	float s1 = min(u_sun.w, 1.0), s2 = max(u_sun.w - 1.0, 0.0) * 0.5;
 	float direct = lit * smoothstep(0.0, 0.3, ndl) * (0.35 + 0.65 * clamp(ndl, 0.0, 1.0));
 	c = base.rgb * mix(u_day.z, shade, s1) * (1.0 + s2 * direct * u_sunc) * ao;
+	c += base.rgb * hit.rgb * blend * u_trace.z * u_day.z;
 	// Glossy ground (wet sand, snow): sun highlight (GGX, rougher with lower gloss)
 	if (gloss > 0.0) {
 		vec3 V = -normalize(p), H = normalize(V + u_sun.xyz);
